@@ -1,11 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ServiceRow from './components/ServiceRow.jsx';
+import ServiceTile from './components/ServiceTile.jsx';
 import EditDialog from './components/EditDialog.jsx';
 import Toasts from './components/Toasts.jsx';
 import { useLiveServices } from './useLiveServices.js';
 import { displayHost, matches, readUsage, recordUsage } from './util.js';
 
+function greeting(h) {
+  if (h < 5) return 'לילה טוב';
+  if (h < 12) return 'בוקר טוב';
+  if (h < 17) return 'צהריים טובים';
+  if (h < 21) return 'ערב טוב';
+  return 'לילה טוב';
+}
+
+function useClock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 15000);
+    return () => clearInterval(t);
+  }, []);
+  return now;
+}
+
 export default function App() {
+  const now = useClock();
   const { data, connected, error, refresh } = useLiveServices();
   const [toasts, setToasts] = useState([]);
   const [query, setQuery] = useState('');
@@ -116,6 +135,13 @@ export default function App() {
       </header>
 
       <section className="hero">
+        <p className="greeting">
+          <span>{greeting(now.getHours())}</span>
+          <time dateTime={now.toISOString()}>
+            {now.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' })}
+          </time>
+          <span className="date">{now.toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'long' })}</span>
+        </p>
         <label htmlFor="q" className="sr-only">חיפוש שירות</label>
         <input
           id="q"
@@ -158,12 +184,12 @@ export default function App() {
       {!data && !error && <p className="empty">סורק את השרת…</p>}
 
       <main className="groups">
-        {groups.map(([group, list]) => (
-          <section className="group" key={group}>
+        {groups.map(([group, list], gi) => (
+          <section className="group" key={group} style={{ '--n': Math.min(list.length, 6) }}>
             <h2>{group}<span className="count">{list.length}</span></h2>
-            <ul>
-              {list.map((s) => (
-                <ServiceRow key={s.key} service={s} onUse={use} onEdit={() => setEditing(s)} />
+            <ul className="tiles">
+              {list.map((s, i) => (
+                <ServiceTile key={s.key} service={s} index={gi * 3 + i} onUse={use} onEdit={() => setEditing(s)} />
               ))}
             </ul>
           </section>
