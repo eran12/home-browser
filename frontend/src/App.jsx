@@ -1,239 +1,213 @@
-import { useState, useEffect, useCallback } from 'react';
-import Header from './components/Header.jsx';
-import TabBar from './components/TabBar.jsx';
-import ServiceCard from './components/ServiceCard.jsx';
-import IframeView from './components/IframeView.jsx';
-import LinkModal from './components/LinkModal.jsx';
-
-const REFRESH_MS = parseInt(import.meta.env.VITE_REFRESH_INTERVAL || '30', 10) * 1000;
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ServiceRow from './components/ServiceRow.jsx';
+import EditDialog from './components/EditDialog.jsx';
+import Toasts from './components/Toasts.jsx';
+import { useLiveServices } from './useLiveServices.js';
+import { displayHost, matches, readUsage, recordUsage } from './util.js';
 
 export default function App() {
-  const [services, setServices] = useState(null);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [lastUpdated, setLastUpdated] = useState(null);
+  const { data, connected, error, refresh } = useLiveServices();
+  const [toasts, setToasts] = useState([]);
+  const [query, setQuery] = useState('');
+  const [showBackground, setShowBackground] = useState(false);
+  const [editing, setEditing] = useState(null); // service | { new: true } | null
+  const [usage, setUsage] = useState(readUsage);
+  const searchRef = useRef(null);
+  const prevRef = useRef(null);
 
-  // Tab state
-  const [tabs, setTabs] = useState([]);
-  const [activeTabId, setActiveTabId] = useState('home');
+  const services = data?.services ?? [];
 
-  // View mode: 'grid' | 'list'
-  const [viewMode, setViewMode] = useState('grid');
-
-  // Filter: 'all' | 'active' | 'inactive'
-  const [filter, setFilter] = useState('all');
-
-  // Custom links
-  const [customLinks, setCustomLinks] = useState([]);
-  const [editingLink, setEditingLink] = useState(null); // null=closed, {}=new, {id,...}=edit
-
-
-  const fetchContainers = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch('/api/containers');
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      setServices(data.services);
-      setLastUpdated(new Date());
-      setError(null);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
+  // Tell the user when something appears, disappears or goes down
   useEffect(() => {
-    fetchContainers();
-    const interval = setInterval(fetchContainers, REFRESH_MS);
-    return () => clearInterval(interval);
-  }, [fetchContainers]);
+    if (!data) return;
+    const prev = prevRef.current;
+    prevRef.current = new Map(data.services.map((s) => [s.key, s]));
+    if (!prev) return;
+    const notes = [];
+    for (const s of data.services) {
+      const was = prev.get(s.key);
+      if (!was && !s.background) notes.push({ tone: 'up', text: `נמצא שירות חדש: ${s.name}` });
+      else if (was && was.state === 'running' && s.state !== 'running' && s.source === 'docker' && !s.background)
+        notes.push({ tone: 'down', text: `${s.name} הפסיק לפעול` });
+      else if (was && was.state !== 'running' && s.state === 'running' && s.source === 'docker' && !s.background)
+        notes.push({ tone: 'up', text: `${s.name} חזר לפעול` });
+    }
+    for (const [key, was] of prev) {
+      if (!prevRef.current.has(key) && !was.background) notes.push({ tone: 'muted', text: `${was.name} הוסר מהשרת` });
+    }
+    if (notes.length) setToasts((t) => [...t, ...notes.map((n) => ({ ...n, id: Math.random() }))]);
+  }, [data]);
 
-  const fetchLinks = useCallback(async () => {
-    try {
-      const res = await fetch('/api/links');
-      if (res.ok) setCustomLinks(await res.json());
-    } catch {}
-  }, []);
+  // "/" focuses search, Escape clears it
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === '/' && document.activeElement !== searchRef.current && !editing) {
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editing]);
 
-  useEffect(() => { fetchLinks(); }, [fetchLinks]);
+  const visible = services.filter((s) => !s.background && !s.hidden);
+  const filtered = useMemo(() => visible.filter((s) => matches(s, query)), [visible, query]);
 
-  const handleSaveLink = useCallback(async (data) => {
-    const isEdit = !!data.id;
-    await fetch(isEdit ? `/api/links/${data.id}` : '/api/links', {
-      method: isEdit ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    fetchLinks();
-    setEditingLink(null);
-  }, [fetchLinks]);
+  const groups = useMemo(() => {
+    const map = new Map();
+    for (const s of filtered) {
+      if (!map.has(s.group)) map.set(s.group, []);
+      map.get(s.group).push(s);
+    }
+    // Bigger groups first, the catch-all groups last
+    const tail = ['שונות', 'קישורים'];
+    return [...map.entries()].sort(
+      ([a, x], [b, y]) => tail.includes(a) - tail.includes(b) || y.length - x.length || a.localeCompare(b, 'he'),
+    );
+  }, [filtered]);
 
-  const handleDeleteLink = useCallback(async (id) => {
-    if (!window.confirm('Delete this custom link?')) return;
-    await fetch(`/api/links/${id}`, { method: 'DELETE' });
-    fetchLinks();
-  }, [fetchLinks]);
+  const frequent = useMemo(() => {
+    if (query) return [];
+    return visible
+      .filter((s) => usage[s.key] && s.url)
+      .sort((a, b) => usage[b.key] - usage[a.key])
+      .slice(0, 6);
+  }, [visible, usage, query]);
 
-  const openTab = useCallback((service) => {
-    if (!service.url) return;
-    setTabs((prev) => {
-      if (prev.find((t) => t.id === service.id)) return prev;
-      return [...prev, { id: service.id, name: service.name, url: service.url, icon: service.icon }];
-    });
-    setActiveTabId(service.id);
-  }, []);
+  const use = useCallback((s) => setUsage(recordUsage(s.key)), []);
+  const open = useCallback((s) => {
+    if (!s.url) return;
+    use(s);
+    window.open(s.url, '_blank', 'noopener');
+  }, [use]);
 
-  const closeTab = useCallback((id) => {
-    setTabs((prev) => prev.filter((t) => t.id !== id));
-    setActiveTabId((prev) => (prev === id ? 'home' : prev));
-  }, []);
+  const onSearchKey = (e) => {
+    if (e.key === 'Enter' && filtered[0]) open(filtered[0]);
+    if (e.key === 'Escape') setQuery('');
+  };
 
-  // Split into accessible (has URL) and no-url groups
-  const allServices = services ?? [];
-  const accessible = allServices.filter((s) => s.url).sort((a, b) => a.name.localeCompare(b.name));
-  const noUrl     = allServices.filter((s) => !s.url).sort((a, b) => a.name.localeCompare(b.name));
-
-  // Apply filter
-  const showAccessible = filter === 'all' || filter === 'accessible';
-  const showNoUrl      = filter === 'all' || filter === 'no-url';
-
-  const totalRunning = services?.filter((s) => s.state === 'running').length ?? 0;
-  const activeTab = tabs.find((t) => t.id === activeTabId);
-  const isHome = activeTabId === 'home';
+  const background = services.filter((s) => s.background || s.hidden);
+  const running = visible.filter((s) => s.health?.status === 'up').length;
+  const problems = visible.filter((s) => s.health?.status === 'down' || s.health?.status === 'degraded');
+  const groupNames = [...new Set(services.map((s) => s.group))];
 
   return (
-    <div className="app">
-      {editingLink !== null && (
-        <LinkModal
-          link={editingLink.id ? editingLink : null}
-          onSave={handleSaveLink}
-          onClose={() => setEditingLink(null)}
+    <div className="page">
+      <header className="topbar">
+        <div className="brand">
+          <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" /><path d="M8 16.5 16 9l8 7.5V24h-5.5v-5h-5v5H8z" /></svg>
+          <span>השירותים בבית</span>
+        </div>
+        <div className="summary" aria-live="polite">
+          {data && <span className="pill">{running} פעילים</span>}
+          {problems.length > 0 && (
+            <span className="pill pill--down" title={problems.map((p) => p.name).join(', ')}>
+              {problems.length} לא מגיבים
+            </span>
+          )}
+          <span className={`live ${connected ? 'live--on' : ''}`} title={connected ? 'הרשימה מתעדכנת מעצמה כשמוסיפים או מסירים שירות' : 'מנסה להתחבר מחדש…'}>
+            {connected ? 'מתעדכן אוטומטית' : 'מתחבר…'}
+          </span>
+        </div>
+        <div className="actions">
+          <button className="btn" onClick={refresh}>סריקה מחדש</button>
+          <button className="btn btn--primary" onClick={() => setEditing({ new: true })}>הוספת קישור</button>
+        </div>
+      </header>
+
+      <section className="hero">
+        <label htmlFor="q" className="sr-only">חיפוש שירות</label>
+        <input
+          id="q"
+          ref={searchRef}
+          className="search"
+          type="search"
+          placeholder="לאן נכנסים?"
+          autoComplete="off"
+          autoFocus
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={onSearchKey}
+        />
+        <p className="hint">
+          {query
+            ? filtered[0]
+              ? <>Enter פותח את <strong>{filtered[0].name}</strong></>
+              : 'אין שירות בשם הזה. אפשר להוסיף אותו כקישור.'
+            : <>{visible.length} שירותים בשרת {data?.serverHost}. מקלידים כדי לסנן, <kbd>/</kbd> מכל מקום.</>}
+        </p>
+
+        {frequent.length > 0 && (
+          <nav className="frequent" aria-label="בשימוש תדיר">
+            {frequent.map((s) => (
+              <button key={s.key} className="chip" onClick={() => open(s)} title={displayHost(s.url)}>
+                {s.icon ? <img src={s.icon} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} /> : null}
+                {s.name}
+              </button>
+            ))}
+          </nav>
+        )}
+      </section>
+
+      {(error || data?.dockerError) && (
+        <div className="banner" role="alert">
+          {error ? `אין חיבור לשרת של הדף: ${error}` : `אין גישה ל-Docker, ולכן שירותים חדשים לא יתגלו: ${data.dockerError}. בדקו ש-/var/run/docker.sock ממופה לקונטיינר.`}
+        </div>
+      )}
+
+      {!data && !error && <p className="empty">סורק את השרת…</p>}
+
+      <main className="groups">
+        {groups.map(([group, list]) => (
+          <section className="group" key={group}>
+            <h2>{group}<span className="count">{list.length}</span></h2>
+            <ul>
+              {list.map((s) => (
+                <ServiceRow key={s.key} service={s} onUse={use} onEdit={() => setEditing(s)} />
+              ))}
+            </ul>
+          </section>
+        ))}
+        {data && groups.length === 0 && query && (
+          <div className="empty">
+            <p>לא נמצא שירות שמתאים ל״{query}״.</p>
+            <button className="btn btn--primary" onClick={() => setEditing({ new: true, name: query })}>הוספת „{query}” כקישור</button>
+          </div>
+        )}
+      </main>
+
+      {background.length > 0 && (
+        <section className="background">
+          <button className="disclosure" aria-expanded={showBackground} onClick={() => setShowBackground((v) => !v)}>
+            שירותי רקע ומוסתרים ({background.length})
+          </button>
+          {showBackground && (
+            <>
+              <p className="hint">קונטיינרים בלי ממשק (מסדי נתונים, תורים, עוזרים) ושירותים שהסתרתם. אם לאחד מהם יש כתובת, ערכו אותו והוסיפו אותה.</p>
+              <ul className="background-list">
+                {background.map((s) => (
+                  <ServiceRow key={s.key} service={s} compact onUse={use} onEdit={() => setEditing(s)} />
+                ))}
+              </ul>
+            </>
+          )}
+        </section>
+      )}
+
+      <footer className="foot">
+        מתגלה אוטומטית מ-Docker ומ-Traefik. כדי לשלוט בשירות מתוך docker-compose: <code>homepage.name</code>, <code>homepage.group</code>, <code>homepage.url</code>, <code>homepage.icon</code>, <code>homepage.hide</code>.
+      </footer>
+
+      {editing && (
+        <EditDialog
+          service={editing.new ? null : editing}
+          initialName={editing.name}
+          groups={groupNames}
+          onClose={() => setEditing(null)}
+          onSaved={() => setEditing(null)}
         />
       )}
-
-      <Header
-        totalServices={services?.length ?? 0}
-        totalRunning={totalRunning}
-        lastUpdated={lastUpdated}
-        onRefresh={fetchContainers}
-        loading={loading}
-        viewMode={viewMode}
-        onSetViewMode={setViewMode}
-      />
-
-      <TabBar
-        tabs={tabs}
-        activeTabId={activeTabId}
-        onSelect={setActiveTabId}
-        onClose={closeTab}
-      />
-
-      {isHome ? (
-        <main className="main">
-          {error && (
-            <div className="error-banner">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-              Could not reach Docker: {error}
-            </div>
-          )}
-
-          {loading && !services && (
-            <div className="loading">
-              <div className="spinner" />
-              Scanning containers...
-            </div>
-          )}
-
-          {services && (
-            <div className="filter-bar">
-              {[
-                { key: 'all',        label: 'All',        count: allServices.length },
-                { key: 'accessible', label: 'Accessible', count: accessible.length, dot: true },
-                { key: 'no-url',     label: 'No URL',     count: noUrl.length },
-              ].map(({ key, label, count, dot }) => (
-                <button
-                  key={key}
-                  className={`filter-btn ${filter === key ? 'active' : ''}`}
-                  onClick={() => setFilter(key)}
-                >
-                  {dot && <span className="filter-dot" />}
-                  {label}
-                  <span className="filter-count">{count}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {showAccessible && accessible.length > 0 && (
-            <section className="group-section">
-              <h2 className="group-title"><span>Accessible</span></h2>
-              <div className={viewMode === 'list' ? 'cards-list' : 'cards-grid'}>
-                {accessible.map((service) => (
-                  <ServiceCard key={service.id} service={service} onOpen={openTab} viewMode={viewMode} />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {showNoUrl && noUrl.length > 0 && (
-            <section className="group-section">
-              <h2 className="group-title"><span>No URL — add a <code>homepage.url</code> label to access</span></h2>
-              <div className={viewMode === 'list' ? 'cards-list' : 'cards-grid'}>
-                {noUrl.map((service) => (
-                  <ServiceCard key={service.id} service={service} onOpen={openTab} viewMode={viewMode} />
-                ))}
-              </div>
-            </section>
-          )}
-
-          <section className="group-section">
-            <h2 className="group-title">
-              <span>Custom Links</span>
-              <button className="add-link-btn" onClick={() => setEditingLink({})}>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-                Add
-              </button>
-            </h2>
-            {customLinks.length === 0 ? (
-              <button className="add-link-cta" onClick={() => setEditingLink({})}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-                Add your first custom link
-              </button>
-            ) : (
-              <div className={viewMode === 'list' ? 'cards-list' : 'cards-grid'}>
-                {customLinks.map((link) => (
-                  <ServiceCard
-                    key={link.id}
-                    service={{ ...link, state: 'running', status: 'custom', ports: [] }}
-                    onOpen={openTab}
-                    viewMode={viewMode}
-                    isCustom
-                    onEdit={() => setEditingLink(link)}
-                    onDelete={() => handleDeleteLink(link.id)}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-        </main>
-      ) : (
-        activeTab && <IframeView key={activeTab.id} tab={activeTab} />
-      )}
+      <Toasts toasts={toasts} onDone={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
     </div>
   );
 }
