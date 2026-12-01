@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   home-browser:
     image: ${IMAGE:-eranei/home-browser:latest}
@@ -8,13 +6,22 @@ services:
     ports:
       - "${PORT:-8888}:3000"
     volumes:
-      # Read-only access to Docker socket for container discovery
+      # Read-only Docker socket: discovers containers and reacts to start/stop/add/remove live
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Persistent storage for custom links
+      # Custom links + edits made in the UI
       - ${DATA_DIR:-./data}:/data
+      # Optional: Traefik file-provider config, so routes to non-Docker apps (OMV, CasaOS…) show up too
+      - ${TRAEFIK_DYNAMIC_FILE:-./traefik/dynamic.yml}:/traefik/dynamic.yml:ro
     environment:
-      # Set to your server's IP or hostname so port links work from your browser
-      # Example: SERVER_HOST=192.168.1.10  or  SERVER_HOST=myserver.local
+      # Server IP/hostname used to build LAN links (http://SERVER_HOST:port)
       - SERVER_HOST=${SERVER_HOST:-localhost}
-      # How often the UI auto-refreshes (seconds)
+      # Full rescan interval / health-check interval, in seconds
       - REFRESH_INTERVAL=${REFRESH_INTERVAL:-30}
+      - HEALTH_INTERVAL=${HEALTH_INTERVAL:-60}
+      # Docker network shared with Traefik-routed containers (used for health checks)
+      - PROBE_NETWORK=${PROBE_NETWORK:-proxy_net}
+    # To publish it through Traefik instead of a port, add labels such as:
+    # labels:
+    #   - traefik.enable=true
+    #   - traefik.http.routers.home-browser.rule=Host(`apps.example.com`)
+    #   - traefik.http.services.home-browser.loadbalancer.server.port=3000
